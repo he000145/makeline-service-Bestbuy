@@ -1,14 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
-	"math/rand"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
@@ -25,7 +25,7 @@ func getOrdersFromQueue() ([]Order, error) {
 	orderQueueName := os.Getenv("ORDER_QUEUE_NAME")
 	if orderQueueName == "" {
 		log.Printf("ORDER_QUEUE_NAME is not set")
-		return nil, errors.New("ORDER_QUEUE_URI is not set")
+		return nil, errors.New("ORDER_QUEUE_NAME is not set")
 	}
 
 	// check if USE_WORKLOAD_IDENTITY_AUTH is set
@@ -42,51 +42,43 @@ func getOrdersFromQueue() ([]Order, error) {
 	if orderQueueHostName != "" && useWorkloadIdentityAuth == "true" {
 		cred, err := azidentity.NewDefaultAzureCredential(nil)
 		if err != nil {
-			log.Fatalf("failed to obtain a workload identity credential: %v", err)
+			log.Printf("failed to obtain a workload identity credential: %v", err)
+			return nil, err
 		}
 
 		client, err := azservicebus.NewClient(orderQueueHostName, cred, nil)
 		if err != nil {
-			log.Fatalf("failed to obtain a service bus client with workload identity credential: %v", err)
-		} else {
-			fmt.Println("successfully created a service bus client with workload identity credentials")
+			log.Printf("failed to obtain a service bus client with workload identity credential: %v", err)
+			return nil, err
 		}
+		log.Printf("Connected to Azure Service Bus with workload identity")
 
 		receiver, err := client.NewReceiverForQueue(orderQueueName, nil)
 		if err != nil {
-			log.Fatalf("failed to create receiver: %v", err)
+			log.Printf("failed to create receiver: %v", err)
+			return nil, err
 		}
 		defer receiver.Close(context.TODO())
 
 		messages, err := receiver.ReceiveMessages(context.TODO(), 10, nil)
 		if err != nil {
-			log.Fatalf("failed to receive messages: %v", err)
+			log.Printf("failed to receive messages: %v", err)
+			return nil, err
 		}
 
 		for _, message := range messages {
-			log.Printf("message received: %s\n", string(message.Body))
-
-			// First, unmarshal the JSON data into a string
-			var jsonStr string
-			err = json.Unmarshal(message.Body, &jsonStr)
-			if err != nil {
-				log.Printf("failed to deserialize message: %s", err)
-				return nil, err
-			}
-
-			// Then, unmarshal the string into an Order
-			order, err := unmarshalOrderFromQueue([]byte(jsonStr))
+			order, err := unmarshalOrderFromQueue(message.Body)
 			if err != nil {
 				log.Printf("failed to unmarshal message: %v", err)
 				return nil, err
 			}
 
-			// Add order to []order slice
 			orders = append(orders, order)
 
 			err = receiver.CompleteMessage(context.TODO(), message, nil)
 			if err != nil {
-				log.Fatalf("failed to complete message: %v", err)
+				log.Printf("failed to complete message: %v", err)
+				return nil, err
 			}
 		}
 	} else {
@@ -99,7 +91,7 @@ func getOrdersFromQueue() ([]Order, error) {
 
 		// Get queue username from environment variable
 		orderQueueUsername := os.Getenv("ORDER_QUEUE_USERNAME")
-		if orderQueueName == "" {
+		if orderQueueUsername == "" {
 			log.Printf("ORDER_QUEUE_USERNAME is not set")
 			return nil, errors.New("ORDER_QUEUE_USERNAME is not set")
 		}
@@ -124,6 +116,7 @@ func getOrdersFromQueue() ([]Order, error) {
 		session, err := conn.NewSession(ctx, nil)
 		if err != nil {
 			log.Printf("unable to create a new session")
+			return nil, err
 		}
 
 		{
@@ -140,24 +133,20 @@ func getOrdersFromQueue() ([]Order, error) {
 			}()
 
 			for {
-				log.Printf("getting orders")
-
 				ctx, cancel := context.WithTimeout(ctx, 1*time.Second)
-				defer cancel()
 
 				// receive next message
 				msg, err := receiver.Receive(ctx, nil)
+				cancel()
 				if err != nil {
 					if err.Error() == "context deadline exceeded" {
-						log.Printf("no more orders for you: %v", err.Error())
 						break
 					} else {
 						return nil, err
 					}
 				}
 
-				messageBody := string(msg.GetData())
-				log.Printf("message received: %s\n", messageBody)
+				log.Printf("Received queue message for electronics order processing")
 
 				order, err := unmarshalOrderFromQueue(msg.GetData())
 				if err != nil {
@@ -165,13 +154,11 @@ func getOrdersFromQueue() ([]Order, error) {
 					return nil, err
 				}
 
-				// Add order to []order slice
 				orders = append(orders, order)
 
 				// accept message
 				if err = receiver.AcceptMessage(context.TODO(), msg); err != nil {
 					log.Printf("failure accepting message: %s", err)
-					// remove the order from the slice so that we pick it up on the next run
 					orders = orders[:len(orders)-1]
 				}
 			}
@@ -181,19 +168,44 @@ func getOrdersFromQueue() ([]Order, error) {
 }
 
 func unmarshalOrderFromQueue(data []byte) (Order, error) {
+	normalizedPayload, err := normalizeQueuedPayload(data)
+	if err != nil {
+		return Order{}, err
+	}
+
 	var order Order
 
-	err := json.Unmarshal(data, &order)
+	err = json.Unmarshal(normalizedPayload, &order)
 	if err != nil {
 		log.Printf("failed to unmarshal order: %v\n", err)
 		return Order{}, err
 	}
 
-	// add orderkey to order
-	order.OrderID = strconv.Itoa(rand.Intn(100000))
+	order.OrderID = strings.TrimSpace(order.OrderID)
+	if order.OrderID == "" {
+		log.Printf("Queue payload did not include id/orderId, generating a local order id")
+		order.OrderID = strconv.FormatInt(time.Now().UnixNano(), 10)
+	}
 
-	// set the status to pending
 	order.Status = Pending
 
 	return order, nil
+}
+
+func normalizeQueuedPayload(data []byte) ([]byte, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty order payload")
+	}
+
+	if trimmed[0] != '"' {
+		return trimmed, nil
+	}
+
+	var jsonPayload string
+	if err := json.Unmarshal(trimmed, &jsonPayload); err != nil {
+		return nil, err
+	}
+
+	return []byte(strings.TrimSpace(jsonPayload)), nil
 }

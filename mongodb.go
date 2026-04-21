@@ -53,11 +53,11 @@ func NewMongoDBOrderRepo(mongoUri string, mongoDb string, mongoCollection string
 	return &MongoDBOrderRepo{collection}, nil
 }
 
-func (r *MongoDBOrderRepo) GetPendingOrders() ([]Order, error) {
+func (r *MongoDBOrderRepo) GetOrdersByStatus(status Status) ([]Order, error) {
 	ctx := context.TODO()
 
 	var orders []Order
-	cursor, err := r.db.Find(ctx, bson.M{"status": Pending})
+	cursor, err := r.db.Find(ctx, bson.M{"status": status})
 	if err != nil {
 		log.Printf("Failed to find records: %s", err)
 		return nil, err
@@ -72,15 +72,19 @@ func (r *MongoDBOrderRepo) GetPendingOrders() ([]Order, error) {
 
 	// Iterate over the cursor and decode each document
 	for cursor.Next(ctx) {
-		var pendingOrder Order
-		if err := cursor.Decode(&pendingOrder); err != nil {
+		var order Order
+		if err := cursor.Decode(&order); err != nil {
 			log.Printf("Failed to decode order: %s", err)
 			return nil, err
 		}
-		orders = append(orders, pendingOrder)
+		orders = append(orders, order)
 	}
 
 	return orders, nil
+}
+
+func (r *MongoDBOrderRepo) GetPendingOrders() ([]Order, error) {
+	return r.GetOrdersByStatus(Pending)
 }
 
 func (r *MongoDBOrderRepo) GetOrder(id string) (Order, error) {
@@ -129,7 +133,7 @@ func (r *MongoDBOrderRepo) UpdateOrder(order Order) error {
 	filter := bson.D{{Key: "orderid", Value: bson.D{{Key: "$eq", Value: order.OrderID}}}}
 
 	// Update the order
-	log.Printf("Updating order: %v", order)
+	log.Printf("Updating order %s to %s", order.OrderID, order.Status.String())
 	updateResult, err := r.db.UpdateMany(
 		ctx,
 		filter,

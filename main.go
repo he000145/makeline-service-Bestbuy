@@ -4,7 +4,7 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"strconv"
+	"strings"
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
@@ -46,6 +46,7 @@ func main() {
 			"version": os.Getenv("APP_VERSION"),
 		})
 	})
+	startOrderWorker(orderService)
 	router.Run(":3001")
 }
 
@@ -57,7 +58,7 @@ func OrderMiddleware(orderService *OrderService) gin.HandlerFunc {
 	}
 }
 
-// Fetches orders from the order queue and stores them in database
+// Manually synchronizes new orders from the queue and returns the pending orders
 func fetchOrders(c *gin.Context) {
 	client, ok := c.MustGet("orderService").(*OrderService)
 	if !ok {
@@ -66,24 +67,18 @@ func fetchOrders(c *gin.Context) {
 		return
 	}
 
-	// Get orders from the queue
-	orders, err := getOrdersFromQueue()
+	orderImportLock.Lock()
+	defer orderImportLock.Unlock()
+
+	_, err := syncOrdersFromQueue(client)
 	if err != nil {
 		log.Printf("Failed to fetch orders from queue: %s", err)
 		c.AbortWithStatus(http.StatusInternalServerError)
 		return
 	}
 
-	// Save orders to database
-	err = client.repo.InsertOrders(orders)
-	if err != nil {
-		log.Printf("Failed to save orders to database: %s", err)
-		c.AbortWithStatus(http.StatusInternalServerError)
-		return
-	}
-
-	// Return the orders to be processed
-	orders, err = client.repo.GetPendingOrders()
+	// Return the current pending orders
+	orders, err := client.repo.GetPendingOrders()
 	if err != nil {
 		log.Printf("Failed to get pending orders from database: %s", err)
 		c.AbortWithStatus(http.StatusInternalServerError)
@@ -102,14 +97,12 @@ func getOrder(c *gin.Context) {
 		return
 	}
 
-	id, err := strconv.Atoi(c.Param("id"))
-	if err != nil {
-		log.Printf("Failed to convert order id to int: %s", err)
+	sanitizedOrderId := strings.TrimSpace(c.Param("id"))
+	if sanitizedOrderId == "" {
+		log.Printf("Order id is required")
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
-
-	sanitizedOrderId := strconv.FormatInt(int64(id), 10)
 
 	order, err := client.repo.GetOrder(sanitizedOrderId)
 	if err != nil {
@@ -130,38 +123,36 @@ func updateOrder(c *gin.Context) {
 		return
 	}
 
-	// unmarsal the order from the request body
+	// unmarshal the order from the request body
 	var order Order
 	if err := c.BindJSON(&order); err != nil {
 		log.Printf("Failed to unmarshal order: %s", err)
-		c.AbortWithStatus(http.StatusInternalServerError)
-		return
-	}
-
-	id, err := strconv.Atoi(order.OrderID)
-	if err != nil {
-		log.Printf("Failed to convert order id to int: %s", err)
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
 
-	sanitizedOrderId := strconv.FormatInt(int64(id), 10)
+	sanitizedOrderId := strings.TrimSpace(order.OrderID)
+	if sanitizedOrderId == "" {
+		log.Printf("Order id is required")
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
 
 	sanitizedOrder := Order{
 		OrderID:    sanitizedOrderId,
-		CustomerID: order.CustomerID,
+		CustomerID: strings.TrimSpace(order.CustomerID),
 		Items:      order.Items,
-		Status:     order.Status,
+		Status:     normalizeStatus(order.Status),
 	}
 
-	err = client.repo.UpdateOrder(sanitizedOrder)
+	err := client.UpdateOrder(sanitizedOrder)
 	if err != nil {
 		log.Printf("Failed to update order status: %s", err)
 		c.AbortWithStatus(http.StatusInternalServerError)
 		return
 	}
 
-	c.SetAccepted("202")
+	c.JSON(http.StatusAccepted, sanitizedOrder)
 }
 
 // Gets an environment variable or exits if it is not set
@@ -170,7 +161,7 @@ func getEnvVar(varName string, fallbackVarNames ...string) string {
 	if value == "" {
 		for _, fallbackVarName := range fallbackVarNames {
 			value = os.Getenv(fallbackVarName)
-			if value == "" {
+			if value != "" {
 				break
 			}
 		}

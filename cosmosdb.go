@@ -72,13 +72,13 @@ func NewCosmosDBOrderRepo(cosmosDbEndpoint string, dbName string, containerName 
 	return &CosmosDBOrderRepo{container, partitionKey}, nil
 }
 
-func (r *CosmosDBOrderRepo) GetPendingOrders() ([]Order, error) {
+func (r *CosmosDBOrderRepo) GetOrdersByStatus(status Status) ([]Order, error) {
 	var orders []Order
 
 	pk := azcosmos.NewPartitionKeyString(r.partitionKey.Value)
 	opt := &azcosmos.QueryOptions{
 		QueryParameters: []azcosmos.QueryParameter{
-			{Name: "@status", Value: Pending},
+			{Name: "@status", Value: status},
 		},
 	}
 	queryPager := r.db.NewQueryItemsPager("SELECT * FROM o WHERE o.status = @status", pk, opt)
@@ -101,6 +101,10 @@ func (r *CosmosDBOrderRepo) GetPendingOrders() ([]Order, error) {
 		}
 	}
 	return orders, nil
+}
+
+func (r *CosmosDBOrderRepo) GetPendingOrders() ([]Order, error) {
+	return r.GetOrdersByStatus(Pending)
 }
 
 func (r *CosmosDBOrderRepo) GetOrder(id string) (Order, error) {

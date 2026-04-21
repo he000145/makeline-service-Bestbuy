@@ -2,37 +2,33 @@
 GET /health
 Host: localhost:3001
 
-### Fetch orders from rabbitmq and put into mongodb
+### Pull new electronics orders from the queue and return pending orders
 GET /order/fetch
 Host: localhost:3001
 
-### Get order for processing
-GET /order/44821
+### Get a single order by id
+GET /order/BB-10001
 Host: localhost:3001
 
-### Update the order
+### Update an order status
+### Status values: 0=pending, 1=processing, 2=completed
 PUT /order
 Host: localhost:3001
 Content-Type: application/json
 
 {
-    "orderId": "65982",
-    "customerId": "1022466235",
+    "orderId": "BB-10001",
+    "customerId": "CUST-2048",
     "items": [
         {
-            "productId": 0,
-            "quantity": 2,
-            "price": 22.428429
-        },
-        {
-            "productId": 0,
+            "productId": 501001,
             "quantity": 1,
-            "price": 99.63117
+            "price": 1299.99
         },
         {
-            "productId": 0,
+            "productId": 502315,
             "quantity": 2,
-            "price": 93.84932
+            "price": 39.99
         }
     ],
     "status": 1
